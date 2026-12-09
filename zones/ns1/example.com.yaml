@@ -1,0 +1,7 @@
+---
+'':
+  type: A
+  value: 192.0.2.10
+www:
+  type: A
+  value: 192.0.2.99

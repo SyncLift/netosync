@@ -1,0 +1,10 @@
+---
+'':
+  type: A
+  value: 192.0.2.10
+api:
+  type: A
+  value: 192.0.2.99
+stale-host:
+  type: A
+  value: 192.0.2.250

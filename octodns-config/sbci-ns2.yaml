@@ -1,0 +1,20 @@
+---
+providers:
+  config:
+    class: octodns.provider.yaml.YamlProvider
+    directory: ./zones/source
+    default_ttl: 300
+    enforce_order: true
+
+  ns2_yaml:
+    class: octodns.provider.yaml.YamlProvider
+    directory: ./zones/ns2
+    default_ttl: 300
+    enforce_order: true
+
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - ns2_yaml

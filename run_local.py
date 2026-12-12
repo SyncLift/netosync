@@ -29,7 +29,10 @@ def main() -> int:
         "--commit",
         action="store_true",
         default=False,
-        help="Simulate checking 'Commit changes' in NetBox (runs with dry_run=False / --doit).",
+        help=(
+            "Simulate checking 'Commit changes' in NetBox (runs with dry_run=False "
+            "/ --doit)."
+        ),
     )
     parser.add_argument(
         "--verbose",
@@ -41,7 +44,10 @@ def main() -> int:
         "--debug",
         action="store_true",
         default=False,
-        help="Mirror `octodns-sync --debug` (full script only; overrides --verbose/quiet).",
+        help=(
+            "Mirror `octodns-sync --debug` (full script only; overrides "
+            "--verbose/quiet)."
+        ),
     )
     parser.add_argument(
         "--force",
@@ -58,7 +64,9 @@ def main() -> int:
     parser.add_argument("--zones", default="", help="Eligible zones (comma list).")
     parser.add_argument("--sources", default="", help="Eligible sources (comma list).")
     parser.add_argument("--targets", default="", help="Eligible targets (comma list).")
-    parser.add_argument("--checksum", default="", help="Plan checksum from a reviewed dry-run.")
+    parser.add_argument(
+        "--checksum", default="", help="Plan checksum from a reviewed dry-run."
+    )
     parser.add_argument(
         "--event-hook",
         action="store_true",
@@ -73,7 +81,10 @@ def main() -> int:
         "--configs",
         nargs="+",
         default=LOCAL_DEFAULT_CONFIGS,
-        help="Override octoDNS YAML config files to run (relative to the current directory).",
+        help=(
+            "Override octoDNS YAML config files to run (relative to the current "
+            "directory)."
+        ),
     )
     args = parser.parse_args()
 
@@ -91,6 +102,7 @@ def main() -> int:
         allowed.update(existing.split(os.pathsep))
     os.environ["NETOSYNC_ALLOWED_CONFIG_DIRS"] = os.pathsep.join(sorted(allowed))
 
+    os.environ.setdefault("NETOSYNC_EVENT_COOLDOWN", "0")
     module = octodns_lite if args.lite else octodns_sync
     script = module.OctoDNSSync()
     if args.event_hook:
@@ -107,6 +119,22 @@ def main() -> int:
             "status": "active",
         }
         commit = args.commit
+        ignored = [
+            name
+            for name, value in (
+                ("--force", args.force),
+                ("--zones", args.zones),
+                ("--sources", args.sources),
+                ("--targets", args.targets),
+                ("--checksum", args.checksum),
+            )
+            if value
+        ]
+        if ignored:
+            print(
+                f"NOTE: {', '.join(ignored)} ignored in --event-hook "
+                "mode (Event Rules pass no form fields)."
+            )
         print("Simulating NetBox Event Rule payload:", data)
         if not commit:
             print(

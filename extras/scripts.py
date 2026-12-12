@@ -1,4 +1,5 @@
-"""Minimal local shim of NetBox's `extras.scripts` for testing Custom Scripts without NetBox.
+"""Minimal local shim of NetBox's `extras.scripts` for testing Custom Scripts without
+NetBox.
 
 Deliberately mirrors the NetBox behaviors the scripts depend on:
 `log_failure` sets `self.failed`, and unknown ScriptVar options raise
@@ -92,7 +93,8 @@ class IntegerVar(ScriptVar):
 
 
 class Script:
-    """Minimal compatible base class mirroring NetBox `extras.scripts.Script` logging."""
+    """Minimal compatible base class mirroring NetBox `extras.scripts.Script`
+    logging."""
 
     class Meta:
         name = ""

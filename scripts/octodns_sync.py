@@ -10,7 +10,8 @@ Safety properties (see README for the full list):
 - Config paths must resolve inside an allowlisted directory (the
   default configs' directory by default; setting
   `NETOSYNC_ALLOWED_CONFIG_DIRS` in the RQ worker environment replaces
-  that list entirely, `os.pathsep`-separated). An octoDNS config names arbitrary provider
+  that list entirely, `os.pathsep`-separated). An octoDNS config names arbitrary
+    provider
   classes and fetches `env/NAME` secrets, so an unrestricted path field
   would let anyone who can *run* this script execute any config on the
   box with the worker's credentials.
@@ -23,9 +24,14 @@ Safety properties (see README for the full list):
 - Relative paths inside a config (e.g. a YamlProvider `directory`) are
   resolved relative to the config file's directory, not the worker CWD.
 - Runs are serialized with an advisory file lock (single-host only;
-  override the path with `NETOSYNC_LOCK_FILE`). Config-relative paths
-  require changing the process CWD, so this assumes the usual
+  override the path with `NETOSYNC_LOCK_FILE`, wait bound with
+  `NETOSYNC_LOCK_TIMEOUT` seconds, default 300). The lock file is
+  opened `O_NOFOLLOW` mode 0600. Config-relative paths require
+  changing the process CWD, so this assumes the usual
   one-job-at-a-time RQ worker process.
+- Event Rule runs are debounced: if a commit succeeded within
+  `NETOSYNC_EVENT_COOLDOWN` seconds (default 60, 0 disables), the
+  event run is skipped instead of publishing again.
 - The plan is captured from octoDNS's `Plan` logger (the default
   `PlanLogger` plan output ignores `plan_output_fh`) and included in the
   returned output, including on failure.
@@ -38,6 +44,7 @@ import io
 import logging
 import os
 import re
+import time
 import traceback
 from pathlib import Path
 
@@ -46,8 +53,9 @@ try:
 except ImportError:  # non-POSIX: locking is a no-op
     fcntl = None
 
-from extras.scripts import BooleanVar, Script, TextVar
 from octodns.manager import Manager
+
+from extras.scripts import BooleanVar, Script, TextVar
 
 DEFAULT_CONFIG_FILES = [
     "/opt/netbox/octodns-config/sbci-ns1.yaml",
@@ -115,7 +123,10 @@ class NetBoxLogHandler(logging.Handler):
                 return
             msg = _redact(self.format(record))
             if record.exc_info:
-                msg = f"{msg}\n{_redact(self.formatter.formatException(record.exc_info))}"
+                exc_text = _redact(
+                    self.formatter.formatException(record.exc_info)
+                )
+                msg = f"{msg}\n{exc_text}"
             if record.levelno >= logging.ERROR:
                 self.script.log_warning(f"[error] {msg}")
             elif record.levelno >= logging.WARNING:
@@ -161,8 +172,12 @@ def _allowed_config_dirs() -> list[Path]:
     return resolved
 
 
-def _validate_config_path(path: str) -> str:
-    """Resolve a config path and enforce the allowlist + existence."""
+def _validate_config_path(path: str) -> tuple[str, tuple[int, int]]:
+    """Resolve a config path, enforce allowlist + existence.
+
+    Returns the resolved path and its (device, inode) so the caller can
+    detect the file being swapped between validation and use.
+    """
     resolved = Path(path).expanduser().resolve()
     allowed = _allowed_config_dirs()
     if not any(resolved.is_relative_to(d) for d in allowed):
@@ -173,7 +188,8 @@ def _validate_config_path(path: str) -> str:
         )
     if not resolved.is_file():
         raise ValueError(f"Config file not found: {path}")
-    return str(resolved)
+    stat = resolved.stat()
+    return str(resolved), (stat.st_dev, stat.st_ino)
 
 
 def _resolve_config_files(data: object) -> list[str]:
@@ -255,17 +271,77 @@ def _resolve_bool(data: dict, key: str, default: bool) -> bool:
     return value
 
 
+def _lock_path() -> str:
+    return os.environ.get("NETOSYNC_LOCK_FILE", "/tmp/octodns-sync.lock")
+
+
+def _state_path() -> str:
+    return os.environ.get(
+        "NETOSYNC_STATE_FILE", _lock_path() + ".last-success"
+    )
+
+
+def _event_cooldown_remaining() -> float:
+    """Seconds left in the Event Rule debounce window (0 = run)."""
+    try:
+        cooldown = float(os.environ.get("NETOSYNC_EVENT_COOLDOWN", "60"))
+    except ValueError:
+        cooldown = 60.0
+    if cooldown <= 0:
+        return 0.0
+    try:
+        last = float(Path(_state_path()).read_text().strip())
+    except (OSError, ValueError):
+        return 0.0
+    return max(0.0, cooldown - (time.time() - last))
+
+
+def _record_success() -> None:
+    try:
+        fd = os.open(
+            _state_path(),
+            os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "w") as fh:
+            fh.write(str(time.time()))
+    except OSError:
+        pass  # debounce is best-effort; never fail a completed sync
+
+
 @contextlib.contextmanager
 def _sync_lock():
-    """Serialize sync runs with an advisory file lock (single-host)."""
+    """Serialize sync runs with an advisory file lock (single-host).
+
+    Bounded wait (NETOSYNC_LOCK_TIMEOUT, default 300s) so queued runs
+    fail loudly instead of stacking up and dying on the job timeout.
+    """
     if fcntl is None:
         yield
         return
-    lock_path = os.environ.get(
-        "NETOSYNC_LOCK_FILE", "/tmp/octodns-sync.lock"
+    try:
+        timeout = float(os.environ.get("NETOSYNC_LOCK_TIMEOUT", "300"))
+    except ValueError:
+        timeout = 300.0
+    fd = os.open(
+        _lock_path(),
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
     )
-    with open(lock_path, "a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+    with os.fdopen(fd, "a+") as fh:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "another octoDNS sync is running "
+                        f"(lock wait exceeded {timeout:g}s)"
+                    ) from None
+                time.sleep(0.5)
         try:
             yield
         finally:
@@ -370,12 +446,31 @@ class OctoDNSSync(Script):
                 )
             }
             checksum = _resolve_checksum(data)
+            if checksum and not commit:
+                # octoDNS treats a matching checksum as authorization
+                # to apply even when dry_run=True; never pass one on
+                # a dry-run.
+                raise ValueError(
+                    "checksum requires Commit changes; refusing to "
+                    "pass it on a dry-run"
+                )
             requested = _resolve_config_files(data)
         except ValueError as exc:
             self.log_failure(str(exc))
             raise
         dry_run = not commit
         mode_label = "DRY-RUN" if dry_run else "COMMIT (--doit)"
+        is_event = isinstance(data, dict) and "config_files" not in data
+        if is_event and commit:
+            remaining = _event_cooldown_remaining()
+            if remaining > 0:
+                msg = (
+                    f"Event Rule run skipped: a sync committed "
+                    f"recently (debounce, {remaining:.0f}s left; "
+                    f"NETOSYNC_EVENT_COOLDOWN=0 disables)."
+                )
+                self.log_info(msg)
+                return f"Mode: {mode_label}\n{msg}"
 
         outcomes: list[str] = []
         plan_outputs: list[str] = []
@@ -385,22 +480,26 @@ class OctoDNSSync(Script):
         try:
             lock_ctx = _sync_lock()
             lock_ctx.__enter__()
-        except OSError as exc:
-            self.log_failure(f"Cannot open sync lock: {exc}")
-            raise RuntimeError(f"Cannot open sync lock: {exc}") from exc
+        except (OSError, TimeoutError) as exc:
+            self.log_failure(f"Cannot acquire sync lock: {exc}")
+            raise RuntimeError(
+                f"Cannot acquire sync lock: {exc}"
+            ) from exc
         try:
             # Validate every path (under the lock, before syncing
             # anything) so a bad entry cannot leave earlier configs
             # applied and later ones unrun.
             errors: list[str] = []
+            inodes: dict[str, tuple[int, int]] = {}
             for path in requested:
                 try:
-                    resolved = _validate_config_path(path)
+                    resolved, inode = _validate_config_path(path)
                 except ValueError as exc:
                     errors.append(str(exc))
                 else:
                     if resolved not in config_paths:
                         config_paths.append(resolved)
+                        inodes[resolved] = inode
             if len(config_paths) > MAX_CONFIG_FILES:
                 errors.append(
                     f"config_files lists {len(config_paths)} distinct "
@@ -424,9 +523,15 @@ class OctoDNSSync(Script):
             prev_plan_propagate = plan_logger.propagate
             handler = NetBoxLogHandler(self)
             plan_capture = _PlanCaptureHandler()
+            checksum_logger = logging.getLogger("Checksum")
+            prev_checksum_propagate = checksum_logger.propagate
             try:
                 root_logger.addHandler(handler)
                 plan_logger.addHandler(plan_capture)
+                # octoDNS logs the plan checksum to its own logger;
+                # capture it so a dry-run reviewer can copy it.
+                checksum_logger.addHandler(plan_capture)
+                checksum_logger.propagate = False
                 # The plan is returned in the script output; don't also
                 # forward it through the root handler as a log message
                 # (NetBox renders log messages as Markdown and mangles
@@ -448,6 +553,12 @@ class OctoDNSSync(Script):
                     plan_capture.messages.clear()
                     plan_buf = io.StringIO()
                     try:
+                        stat = Path(config_path).stat()
+                        if (stat.st_dev, stat.st_ino) != inodes[config_path]:
+                            raise ValueError(
+                                "config file changed between "
+                                "validation and use; refusing to run"
+                            )
                         with _chdir(str(Path(config_path).parent)):
                             manager = Manager(config_file=config_path)
                             total_changes = manager.sync(
@@ -465,6 +576,16 @@ class OctoDNSSync(Script):
                         plan_text = plan_buf.getvalue().strip() or "\n".join(
                             plan_capture.messages
                         ).strip()
+                        checksum_lines = [
+                            m
+                            for m in plan_capture.messages
+                            if m.startswith("checksum=")
+                            and m not in plan_text
+                        ]
+                        if checksum_lines:
+                            plan_text = "\n".join(
+                                [plan_text, *checksum_lines]
+                            ).strip()
                         if plan_text:
                             plan_outputs.append(
                                 f"=== {config_path} ===\n{plan_text}"
@@ -500,6 +621,8 @@ class OctoDNSSync(Script):
             finally:
                 root_logger.removeHandler(handler)
                 plan_logger.removeHandler(plan_capture)
+                checksum_logger.removeHandler(plan_capture)
+                checksum_logger.propagate = prev_checksum_propagate
                 plan_logger.propagate = prev_plan_propagate
                 root_logger.setLevel(prev_root_level)
                 plan_logger.setLevel(prev_plan_level)
@@ -514,6 +637,8 @@ class OctoDNSSync(Script):
         if len(output) > MAX_OUTPUT_CHARS:
             output = output[:MAX_OUTPUT_CHARS] + "\n[output truncated]"
 
+        if commit and not failures:
+            _record_success()
         if failures:
             # Raise with the full outcome summary (including configs
             # that did apply) so a partial sync is never silent.

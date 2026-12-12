@@ -1,0 +1,14 @@
+target-version = "py311"
+line-length = 88
+
+[lint]
+select = ["E", "F", "I"]
+
+[lint.per-file-ignores]
+# Lite is held to a hard 20-line cap; packed lines are the point.
+"scripts/octodns_lite.py" = ["E401", "E402", "E501", "E701", "E702", "E741", "I001"]
+"tests/*.py" = ["E402"]
+"run_local.py" = ["E402"]
+
+[lint.isort]
+known-first-party = ["extras"]

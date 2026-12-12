@@ -5,6 +5,7 @@ report). Runs against the local `extras.scripts` shim and real
 octoDNS YamlProvider syncs in temp directories; no NetBox, no network.
 """
 
+import fcntl
 import io
 import logging
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 from contextlib import redirect_stdout
@@ -362,6 +364,15 @@ class TestRunLocalHarness(unittest.TestCase):
             before, (self.repo / "zones/ns1/example.com.yaml").read_text()
         )
 
+    def test_event_hook_commit_applies(self):
+        before = (self.repo / "zones/ns1/example.com.yaml").read_text()
+        result = self._run("--event-hook", "--commit", "--force")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ignored in --event-hook", result.stdout)
+        self.assertNotEqual(
+            before, (self.repo / "zones/ns1/example.com.yaml").read_text()
+        )
+
     def test_m4_lite_dry_run_shows_plan(self):
         result = self._run("--lite")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -505,6 +516,105 @@ class TestHunt2(ScriptTestCase):
             "abc123",
             octodns_sync._redact("https://user:hunter2@example.com/?token=abc123"),
         )
+
+
+class TestHardening(ScriptTestCase):
+    def test_lock_contention_times_out_both(self):
+        lock_path = self.tmp / "sync.lock"
+        with open(lock_path, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            with mock.patch.dict(
+                os.environ, {"NETOSYNC_LOCK_TIMEOUT": "1"}
+            ):
+                for run, data in (
+                    (self.run_full, {"config_files": str(self.ns1),
+                                     "quiet": True}),
+                    (self.run_lite, {"config_files": str(self.ns1)}),
+                ):
+                    start = time.monotonic()
+                    with self.assertRaises(RuntimeError) as ctx:
+                        run(data)
+                    self.assertIn("another octoDNS sync", str(ctx.exception))
+                    self.assertLess(time.monotonic() - start, 10)
+
+    def test_lock_symlink_rejected_both(self):
+        target = self.tmp / "target"
+        target.write_text("x")
+        link = self.tmp / "sync.lock"
+        link.symlink_to(target)
+        for run, data in (
+            (self.run_full, {"config_files": str(self.ns1), "quiet": True}),
+            (self.run_lite, {"config_files": str(self.ns1)}),
+        ):
+            with self.assertRaises(RuntimeError):
+                run(data)
+
+    def test_event_debounce_skips_then_cooldown_zero_runs(self):
+        for module, run in (
+            (octodns_sync, self.run_full),
+            (octodns_lite, self.run_lite),
+        ):
+            state = self.tmp / "sync.lock.last-success"
+            if state.exists():
+                state.unlink()
+            with mock.patch.object(
+                module, "DEFAULT_CONFIG_FILES", [str(self.ns1)]
+            ), mock.patch.dict(
+                os.environ, {"NETOSYNC_EVENT_COOLDOWN": "60"}
+            ):
+                out = run({"id": 1}, commit=True)
+                self.assertIn("applied", out)
+                out = run({"id": 2}, commit=True)
+                self.assertIn("skipped", out)
+            with mock.patch.object(
+                module, "DEFAULT_CONFIG_FILES", [str(self.ns1)]
+            ), mock.patch.dict(
+                os.environ, {"NETOSYNC_EVENT_COOLDOWN": "0"}
+            ):
+                out = run({"id": 3}, commit=True)
+                self.assertIn("applied", out)
+
+    def test_checksum_mismatch_refused(self):
+        cfg = self.tmp / "octodns-config/ck.yaml"
+        cfg.write_text(
+            self.ns1.read_text()
+            + "manager:\n  enable_checksum: true\n"
+        )
+        out = self.run_lite({"config_files": str(cfg)})
+        self.assertIn("checksum=", out)
+        checksum = [
+            line.split("checksum=")[1].strip()
+            for line in out.splitlines()
+            if "checksum=" in line
+        ][0]
+        with self.assertRaises(RuntimeError):
+            self.run_lite(
+                {"config_files": str(cfg), "checksum": "deadbeef"},
+                commit=True,
+            )
+        out = self.run_lite(
+            {"config_files": str(cfg), "checksum": checksum}, commit=True
+        )
+        self.assertIn("applied", out)
+        # A checksum on a dry-run must never reach octoDNS (it would
+        # apply); both scripts refuse it.
+        with self.assertRaises(ValueError):
+            self.run_lite({"config_files": str(cfg), "checksum": checksum})
+        with self.assertRaises(ValueError):
+            self.run_full(
+                {"config_files": str(cfg), "quiet": True,
+                 "checksum": checksum}
+            )
+
+    def test_eligible_sources_scopes_sync(self):
+        out = self.run_full(
+            {
+                "config_files": str(self.ns1),
+                "quiet": True,
+                "eligible_sources": "config",
+            }
+        )
+        self.assertIn("Summary", out)
 
 
 if __name__ == "__main__":

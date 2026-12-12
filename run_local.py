@@ -12,8 +12,8 @@ BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 sys.path.insert(0, str(BASE_DIR / "scripts"))
 
+import octodns_lite  # noqa: E402
 import octodns_sync  # noqa: E402
-from octodns_sync import OctoDNSSync  # noqa: E402
 
 LOCAL_DEFAULT_CONFIGS = [
     str(BASE_DIR / "octodns-config" / "sbci-ns1.yaml"),
@@ -38,47 +38,92 @@ def main() -> int:
         help="Disable --quiet mode (sets octoDNS root logging level to INFO).",
     )
     parser.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="Mirror `octodns-sync --debug` (full script only; overrides --verbose/quiet).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Mirror `octodns-sync --force` (apply plans over safety thresholds).",
+    )
+    parser.add_argument(
+        "--lite",
+        action="store_true",
+        default=False,
+        help="Run scripts/octodns_lite.py instead of the full script.",
+    )
+    parser.add_argument(
         "--event-hook",
         action="store_true",
         default=False,
         help=(
             "Simulate a NetBox Event Rule trigger: passes a serialized NetBox object "
-            "as `data` (instead of UI form variables) with commit=True."
+            "as `data` (instead of UI form variables). In real NetBox this commits; "
+            "locally it only commits if you also pass --commit."
         ),
     )
     parser.add_argument(
         "--configs",
         nargs="+",
         default=LOCAL_DEFAULT_CONFIGS,
-        help="Override octoDNS YAML config files to run.",
+        help="Override octoDNS YAML config files to run (relative to the current directory).",
     )
     args = parser.parse_args()
 
-    os.chdir(BASE_DIR)
+    # Resolve config paths against the invocation directory before any
+    # chdir, so relative --configs mean what the caller expects.
+    configs = [str(Path(c).expanduser().resolve()) for c in args.configs]
 
-    script = OctoDNSSync()
+    # Local harness only: allow the chosen configs' directories through
+    # the scripts' allowlist. In NetBox this is set in the RQ worker
+    # environment by an admin, never by the person running the script.
+    allowed = {str(Path(c).parent) for c in configs}
+    allowed.add(str(BASE_DIR / "octodns-config"))
+    existing = os.environ.get("NETOSYNC_ALLOWED_CONFIG_DIRS")
+    if existing:
+        allowed.update(existing.split(os.pathsep))
+    os.environ["NETOSYNC_ALLOWED_CONFIG_DIRS"] = os.pathsep.join(sorted(allowed))
+
+    module = octodns_lite if args.lite else octodns_sync
+    script = module.OctoDNSSync()
     if args.event_hook:
-        # In production, Event Rules pass the serialized model object in `data`
-        # (no `config_files` or `quiet` form fields), so the script falls back to
-        # DEFAULT_CONFIG_FILES. Patch DEFAULT_CONFIG_FILES to our local test configs.
-        octodns_sync.DEFAULT_CONFIG_FILES = list(args.configs)
+        # In production, Event Rules pass the serialized model object in
+        # `data` (no form fields) with commit=True, so the script falls
+        # back to DEFAULT_CONFIG_FILES and publishes. Patch the defaults
+        # to our local test configs, but require an explicit --commit
+        # before mutating anything locally.
+        module.DEFAULT_CONFIG_FILES = list(configs)
         data = {
             "id": 42,
             "address": "192.0.2.10/32",
             "dns_name": "www.example.com",
             "status": "active",
         }
-        commit = True
+        commit = args.commit
         print("Simulating NetBox Event Rule payload:", data)
+        if not commit:
+            print(
+                "NOTE: a real Event Rule run commits (commit=True). "
+                "Pass --commit to reproduce that locally; dry-running."
+            )
     else:
-        data = {
-            "config_files": "\n".join(args.configs),
-            "quiet": not args.verbose,
-        }
+        data = {"config_files": "\n".join(configs), "force": args.force}
+        if not args.lite:
+            data["quiet"] = not args.verbose
+            data["debug"] = args.debug
         commit = args.commit
 
     print("-" * 60)
-    output = script.run(data=data, commit=commit)
+    try:
+        output = script.run(data=data, commit=commit)
+    except (RuntimeError, ValueError, TypeError) as exc:
+        print("-" * 60)
+        print("NetBox Script Output (failed):")
+        print(exc)
+        return 1
     print("-" * 60)
     print("NetBox Script Output:")
     print(output)

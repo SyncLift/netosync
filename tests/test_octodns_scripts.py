@@ -1,0 +1,365 @@
+"""Regression tests for the 2026-12-12 bug hunt findings.
+
+Each test names the finding it covers (H1-H6, M1-M5 in the hunt
+report). Runs against the local `extras.scripts` shim and real
+octoDNS YamlProvider syncs in temp directories; no NetBox, no network.
+"""
+
+import io
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import warnings
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "scripts"))
+
+import octodns_lite  # noqa: E402
+import octodns_sync  # noqa: E402
+
+SOURCE_ZONE = """---
+'':
+  - ttl: 300
+    type: A
+    value: 192.0.2.10
+  - ttl: 300
+    type: TXT
+    value: v=spf1 mx -all
+www:
+  type: A
+  value: 192.0.2.10
+"""
+
+TARGET_ZONE = """---
+'':
+  type: A
+  value: 192.0.2.10
+stale:
+  type: A
+  value: 192.0.2.250
+www:
+  type: A
+  value: 192.0.2.99
+"""
+
+CONFIG_TEMPLATE = """---
+providers:
+  config:
+    class: octodns.provider.yaml.YamlProvider
+    directory: ../zones/source
+    default_ttl: 300
+    enforce_order: true
+    escaped_semicolons: true
+  tgt:
+    class: octodns.provider.yaml.YamlProvider
+    directory: ../zones/{target}
+    default_ttl: 300
+    enforce_order: true
+    escaped_semicolons: true
+zones:
+  example.com.:
+    sources: [config]
+    targets: [tgt]
+"""
+
+
+class ScriptTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="netosync-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "octodns-config").mkdir()
+        for name in ("source", "ns1", "ns2"):
+            (self.tmp / "zones" / name).mkdir(parents=True)
+        (self.tmp / "zones/source/example.com.yaml").write_text(SOURCE_ZONE)
+        (self.tmp / "zones/ns1/example.com.yaml").write_text(TARGET_ZONE)
+        (self.tmp / "zones/ns2/example.com.yaml").write_text(TARGET_ZONE)
+        self.ns1 = self.tmp / "octodns-config/ns1.yaml"
+        self.ns2 = self.tmp / "octodns-config/ns2.yaml"
+        self.ns1.write_text(CONFIG_TEMPLATE.format(target="ns1"))
+        self.ns2.write_text(CONFIG_TEMPLATE.format(target="ns2"))
+
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "NETOSYNC_ALLOWED_CONFIG_DIRS": str(self.tmp / "octodns-config"),
+                "NETOSYNC_LOCK_FILE": str(self.tmp / "sync.lock"),
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+        # Shim log output is noise in test runs.
+        self._stdout = redirect_stdout(io.StringIO())
+        self._stdout.__enter__()
+        self.addCleanup(self._stdout.__exit__, None, None, None)
+
+    def run_full(self, data, commit=False):
+        return octodns_sync.OctoDNSSync().run(data, commit=commit)
+
+    def run_lite(self, data, commit=False):
+        return octodns_lite.OctoDNSSync().run(data, commit=commit)
+
+
+class TestPlanCapture(ScriptTestCase):
+    def test_h1_full_plan_in_return_and_no_apply_on_dry_run(self):
+        before = (self.tmp / "zones/ns1/example.com.yaml").read_text()
+        out = self.run_full({"config_files": str(self.ns1), "quiet": True})
+        self.assertIn("Summary:", out)
+        self.assertIn("dry-run completed", out)
+        self.assertEqual(
+            before, (self.tmp / "zones/ns1/example.com.yaml").read_text()
+        )
+
+    def test_h1_lite_plan_in_return(self):
+        out = self.run_lite({"config_files": str(self.ns1)})
+        self.assertIn("Summary:", out)
+        self.assertIn("Mode: DRY-RUN", out)
+
+
+class TestFailClosedInput(ScriptTestCase):
+    def test_h3_empty_explicit_config_files_raises(self):
+        for module_run in (self.run_full, self.run_lite):
+            for value in ("", "  \n ", [], None, 42, [None], [123]):
+                with self.subTest(run=module_run.__name__, value=value):
+                    with self.assertRaises(ValueError):
+                        module_run({"config_files": value})
+
+    def test_h3_non_dict_data_raises(self):
+        for module_run in (self.run_full, self.run_lite):
+            with self.assertRaises(ValueError):
+                module_run(None)
+
+    def test_h3_event_payload_uses_defaults(self):
+        with mock.patch.object(
+            octodns_sync, "DEFAULT_CONFIG_FILES", [str(self.ns1)]
+        ):
+            out = self.run_full({"id": 42, "dns_name": "www.example.com"})
+        self.assertIn("dry-run completed", out)
+
+    def test_h3_event_payload_cannot_set_force(self):
+        # Serialized object carrying force=True must not steer the run:
+        # unsafe plan (see TestForce) still refused via event payload.
+        self._make_unsafe()
+        with mock.patch.object(
+            octodns_sync, "DEFAULT_CONFIG_FILES", [str(self.ns1)]
+        ):
+            with self.assertRaises(RuntimeError):
+                self.run_full({"id": 1, "force": True})
+
+    def test_m3_commit_must_be_bool(self):
+        for module_run in (self.run_full, self.run_lite):
+            with self.assertRaises(TypeError):
+                module_run({"config_files": str(self.ns1)}, commit="false")
+
+    def _make_unsafe(self):
+        src = "\n".join(
+            f"h{i}:\n  type: A\n  value: 192.0.2.{i}" for i in range(5)
+        )
+        tgt = "\n".join(
+            f"h{i}:\n  type: A\n  value: 192.0.2.{i}" for i in range(10)
+        )
+        (self.tmp / "zones/source/example.com.yaml").write_text("---\n" + src + "\n")
+        (self.tmp / "zones/ns1/example.com.yaml").write_text("---\n" + tgt + "\n")
+
+
+class TestAllowlist(ScriptTestCase):
+    def test_h2_config_outside_allowlist_rejected(self):
+        outside = self.tmp / "outside.yaml"
+        outside.write_text(self.ns1.read_text())
+        for module_run in (self.run_full, self.run_lite):
+            with self.assertRaises(ValueError) as ctx:
+                module_run({"config_files": str(outside)})
+            self.assertIn("outside the allowed", str(ctx.exception))
+
+    def test_h2_symlink_escape_rejected(self):
+        outside = self.tmp / "outside.yaml"
+        outside.write_text(self.ns1.read_text())
+        link = self.tmp / "octodns-config/link.yaml"
+        link.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            self.run_full({"config_files": str(link)})
+
+    def test_h2_missing_config_rejected_before_any_sync(self):
+        missing = self.tmp / "octodns-config/nope.yaml"
+        before = (self.tmp / "zones/ns1/example.com.yaml").read_text()
+        with self.assertRaises(ValueError):
+            self.run_full(
+                {"config_files": f"{self.ns1}\n{missing}"}, commit=True
+            )
+        # Validation happens up front: ns1 must not have applied.
+        self.assertEqual(
+            before, (self.tmp / "zones/ns1/example.com.yaml").read_text()
+        )
+
+
+class TestForce(ScriptTestCase):
+    def setUp(self):
+        super().setUp()
+        TestFailClosedInput._make_unsafe(self)
+
+    def test_h5_unsafe_dry_run_refused_without_force(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_full({"config_files": str(self.ns1), "quiet": True})
+        self.assertIn("force required", str(ctx.exception))
+        # The refused plan is still in the raised output.
+        self.assertIn("Summary:", str(ctx.exception))
+
+    def test_h5_force_allows_dry_run_and_commit(self):
+        out = self.run_full(
+            {"config_files": str(self.ns1), "quiet": True, "force": True}
+        )
+        self.assertIn("dry-run completed", out)
+        out = self.run_lite(
+            {"config_files": str(self.ns1), "force": True}, commit=True
+        )
+        self.assertIn("change(s) applied", out)
+        zone = (self.tmp / "zones/ns1/example.com.yaml").read_text()
+        self.assertNotIn("h9:", zone)
+
+
+class TestPartialApply(ScriptTestCase):
+    def test_h4_failure_summary_includes_applied_config(self):
+        broken = self.tmp / "octodns-config/broken.yaml"
+        broken.write_text("---\nproviders: [not, a, mapping]\nzones: {}\n")
+        before = (self.tmp / "zones/ns1/example.com.yaml").read_text()
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_full(
+                {"config_files": f"{self.ns1}\n{broken}", "quiet": True},
+                commit=True,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("change(s) applied", msg)
+        self.assertIn("sync failed", msg)
+        self.assertNotEqual(
+            before, (self.tmp / "zones/ns1/example.com.yaml").read_text()
+        )
+
+    def test_h4_lite_failure_summary_includes_applied_config(self):
+        broken = self.tmp / "octodns-config/broken.yaml"
+        broken.write_text("---\nproviders: [not, a, mapping]\nzones: {}\n")
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_lite(
+                {"config_files": f"{self.ns1}\n{broken}"}, commit=True
+            )
+        self.assertIn("change(s) applied", str(ctx.exception))
+
+
+class TestRelativePaths(ScriptTestCase):
+    def test_h6_relative_dirs_resolve_from_config_dir_not_cwd(self):
+        foreign = self.tmp / "foreign"
+        foreign.mkdir()
+        previous = os.getcwd()
+        os.chdir(foreign)
+        try:
+            out = self.run_full({"config_files": str(self.ns1), "quiet": True})
+        finally:
+            os.chdir(previous)
+        self.assertIn("Summary:", out)
+        self.assertFalse((foreign / "zones").exists())
+
+
+class TestInputHygiene(ScriptTestCase):
+    def test_m3_duplicate_configs_run_once(self):
+        out = self.run_full(
+            {"config_files": f"{self.ns1}\n{self.ns1}", "quiet": True}
+        )
+        self.assertEqual(out.count("dry-run completed"), 1)
+
+    def test_m3_too_many_configs_rejected(self):
+        many = "\n".join([str(self.ns1)] * (octodns_sync.MAX_CONFIG_FILES + 1))
+        with self.assertRaises(ValueError):
+            self.run_full({"config_files": many})
+
+
+class TestLogHandler(ScriptTestCase):
+    def test_m1_error_record_does_not_mark_failed_and_keeps_traceback(self):
+        script = octodns_sync.OctoDNSSync()
+        handler = octodns_sync.NetBoxLogHandler(script)
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            record = logging.LogRecord(
+                "SomeProvider", logging.ERROR, __file__, 1,
+                "provider error", (), sys.exc_info(),
+            )
+        handler.emit(record)
+        self.assertFalse(script.failed)
+        levels = [level for level, _ in script.messages]
+        self.assertEqual(levels, ["warning"])
+        self.assertIn("RuntimeError: boom", script.messages[0][1])
+
+    def test_m1_framework_loggers_not_forwarded(self):
+        script = octodns_sync.OctoDNSSync()
+        handler = octodns_sync.NetBoxLogHandler(script)
+        record = logging.LogRecord(
+            "django.db", logging.WARNING, __file__, 1, "noise", (), None
+        )
+        handler.emit(record)
+        self.assertEqual(script.messages, [])
+
+
+class TestSampleConfigs(ScriptTestCase):
+    def test_m5_no_escaped_semicolons_deprecation(self):
+        from octodns.manager import Manager
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            Manager(config_file=str(REPO / "octodns-config/sbci-ns1.yaml"))
+        offenders = [
+            str(w.message) for w in caught if "escaped_semicolons" in str(w.message)
+        ]
+        self.assertEqual(offenders, [])
+
+
+class TestRunLocalHarness(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="netosync-harness-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        shutil.copytree(
+            REPO,
+            self.tmp / "repo",
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", ".venv", "tests"
+            ),
+        )
+        self.repo = self.tmp / "repo"
+
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, "run_local.py", *args],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_m2_event_hook_does_not_commit_without_flag(self):
+        before = (self.repo / "zones/ns1/example.com.yaml").read_text()
+        result = self._run("--event-hook")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("real Event Rule run commits", result.stdout)
+        self.assertEqual(
+            before, (self.repo / "zones/ns1/example.com.yaml").read_text()
+        )
+
+    def test_m4_lite_dry_run_shows_plan(self):
+        result = self._run("--lite")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Summary:", result.stdout)
+
+    def test_m4_full_dry_run_shows_plan(self):
+        result = self._run("--verbose")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Summary:", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,18 +1,47 @@
 """NetBox Custom Script wrapper for running octoDNS syncs.
 
-Drop this file into NetBox's configured `SCRIPTS_ROOT` (for example `/opt/netbox/netbox/scripts/`).
-When run from the NetBox UI, checking "Commit changes" passes `commit=True` (equivalent to `--doit`),
-while leaving it unchecked runs octoDNS with `dry_run=True`. When triggered by a NetBox Event Rule
-(automation hook), `data` contains the serialized event object rather than UI form inputs, so this
-script safely falls back to `DEFAULT_CONFIG_FILES` and `quiet=True`.
+Drop this file into NetBox's configured `SCRIPTS_ROOT` (for example
+`/opt/netbox/netbox/scripts/`). When run from the NetBox UI, checking
+"Commit changes" passes `commit=True` (equivalent to `--doit`), while
+leaving it unchecked runs octoDNS with `dry_run=True`.
+
+Safety properties (see README for the full list):
+
+- Config paths must resolve inside an allowlisted directory
+  (`/opt/netbox/octodns-config` by default; override with the
+  `NETOSYNC_ALLOWED_CONFIG_DIRS` environment variable in the RQ worker,
+  `os.pathsep`-separated). An octoDNS config names arbitrary provider
+  classes and fetches `env/NAME` secrets, so an unrestricted path field
+  would let anyone who can *run* this script execute any config on the
+  box with the worker's credentials.
+- An explicitly submitted but empty/invalid `config_files` value fails
+  closed. Only a payload with no `config_files` key at all (a NetBox
+  Event Rule, whose `data` is the serialized object) falls back to
+  `DEFAULT_CONFIG_FILES`. Note that Event Rules run with `commit=True`
+  regardless of `commit_default`: a triggering object change publishes
+  all pending source changes for the default configs.
+- Relative paths inside a config (e.g. a YamlProvider `directory`) are
+  resolved relative to the config file's directory, not the worker CWD.
+- Runs are serialized with an advisory file lock (single-host only;
+  override the path with `NETOSYNC_LOCK_FILE`).
+- The plan is captured from octoDNS's `Plan` logger (the default
+  `PlanLogger` plan output ignores `plan_output_fh`) and included in the
+  returned output, including on failure.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
+import os
 import traceback
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX: locking is a no-op
+    fcntl = None
 
 from extras.scripts import BooleanVar, Script, TextVar
 from octodns.manager import Manager
@@ -22,9 +51,34 @@ DEFAULT_CONFIG_FILES = [
     "/opt/netbox/octodns-config/sbci-ns2.yaml",
 ]
 
+# Directories config files may live in. The RQ worker environment can
+# override this with NETOSYNC_ALLOWED_CONFIG_DIRS (os.pathsep-separated).
+DEFAULT_ALLOWED_CONFIG_DIRS = ["/opt/netbox/octodns-config"]
+
+MAX_CONFIG_FILES = 16
+
+# Logger prefixes that are never forwarded into the NetBox log panel:
+# framework/worker noise that is not octoDNS output.
+_EXCLUDED_LOG_PREFIXES = (
+    "asyncio",
+    "boto3",
+    "botocore",
+    "django",
+    "netbox",
+    "rq",
+    "urllib3",
+)
+
 
 class NetBoxLogHandler(logging.Handler):
-    """Forward Python standard logging records into a NetBox `Script` log panel."""
+    """Forward Python standard logging records into a NetBox `Script` log panel.
+
+    ERROR/CRITICAL records are forwarded as warnings, not failures:
+    NetBox's `log_failure` marks the whole job failed, and a provider
+    that logs an error and recovers should not fail an otherwise
+    successful sync. The script itself calls `log_failure` for real
+    per-config failures.
+    """
 
     def __init__(self, script: Script) -> None:
         super().__init__()
@@ -33,9 +87,13 @@ class NetBoxLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            if record.name.startswith(_EXCLUDED_LOG_PREFIXES):
+                return
             msg = self.format(record)
+            if record.exc_info:
+                msg = f"{msg}\n{self.formatter.formatException(record.exc_info)}"
             if record.levelno >= logging.ERROR:
-                self.script.log_failure(msg)
+                self.script.log_warning(f"[error] {msg}")
             elif record.levelno >= logging.WARNING:
                 self.script.log_warning(msg)
             elif record.levelno >= logging.INFO:
@@ -46,26 +104,136 @@ class NetBoxLogHandler(logging.Handler):
             self.handleError(record)
 
 
+class _PlanCaptureHandler(logging.Handler):
+    """Collect `Plan` logger records so the plan lands in the script output.
+
+    octoDNS's default plan output (`PlanLogger`) writes the plan to the
+    `Plan` logger and ignores `plan_output_fh`, so capturing that logger
+    is the only reliable way to surface the plan in NetBox.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _allowed_config_dirs() -> list[Path]:
+    raw = os.environ.get("NETOSYNC_ALLOWED_CONFIG_DIRS")
+    dirs = raw.split(os.pathsep) if raw else list(DEFAULT_ALLOWED_CONFIG_DIRS)
+    # The default configs' own directory is always allowed.
+    dirs += [str(Path(p).parent) for p in DEFAULT_CONFIG_FILES]
+    resolved: list[Path] = []
+    for d in dirs:
+        if d.strip():
+            p = Path(d.strip()).expanduser().resolve()
+            if p not in resolved:
+                resolved.append(p)
+    return resolved
+
+
+def _validate_config_path(path: str) -> str:
+    """Resolve a config path and enforce the allowlist + existence."""
+    resolved = Path(path).expanduser().resolve()
+    allowed = _allowed_config_dirs()
+    if not any(resolved.is_relative_to(d) for d in allowed):
+        raise ValueError(
+            f"Config file {path!r} resolves to {resolved}, which is outside "
+            f"the allowed config directories: "
+            f"{', '.join(str(d) for d in allowed)}"
+        )
+    if not resolved.is_file():
+        raise ValueError(f"Config file not found: {path}")
+    return str(resolved)
+
+
 def _resolve_config_files(data: object) -> list[str]:
-    """Extract config file paths from UI form data, or fall back to defaults for Event Rules."""
+    """Extract config paths from form data, or defaults for Event Rules.
+
+    Fail closed: an explicitly submitted empty/invalid value is an
+    error, not a silent fallback to the production defaults. Only a
+    dict with no `config_files` key (an Event Rule payload) uses the
+    defaults.
+    """
     if not isinstance(data, dict):
+        raise ValueError(
+            f"Expected dict form/event data, got {type(data).__name__}"
+        )
+    if "config_files" not in data:
         return list(DEFAULT_CONFIG_FILES)
 
-    raw = data.get("config_files")
+    raw = data["config_files"]
     if isinstance(raw, str):
         paths = [line.strip() for line in raw.splitlines() if line.strip()]
-        return paths or list(DEFAULT_CONFIG_FILES)
-    if isinstance(raw, (list, tuple)):
-        paths = [str(item).strip() for item in raw if str(item).strip()]
-        return paths or list(DEFAULT_CONFIG_FILES)
-    return list(DEFAULT_CONFIG_FILES)
+    elif isinstance(raw, (list, tuple)):
+        paths = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"config_files entries must be non-empty strings, "
+                    f"got {item!r}"
+                )
+            paths.append(item.strip())
+    else:
+        raise ValueError(
+            f"config_files must be a string or list of strings, "
+            f"got {type(raw).__name__}"
+        )
+    if not paths:
+        raise ValueError(
+            "config_files is empty; refusing to fall back to the default "
+            "configs. Enter at least one config path."
+        )
+    if len(paths) > MAX_CONFIG_FILES:
+        raise ValueError(
+            f"config_files lists {len(paths)} configs; "
+            f"the limit is {MAX_CONFIG_FILES}"
+        )
+    return paths
 
 
-def _resolve_quiet(data: object) -> bool:
-    """Extract quiet flag from UI form data, defaulting to True for Event Rule payloads."""
-    if isinstance(data, dict) and isinstance(data.get("quiet"), bool):
-        return data["quiet"]
-    return True
+def _resolve_bool(data: dict, key: str, default: bool) -> bool:
+    """Extract a boolean form field; only form submissions may set it.
+
+    Event Rule payloads (no `config_files` key) always get the default,
+    so a serialized object field named e.g. `force` cannot steer a run.
+    """
+    if not isinstance(data, dict) or "config_files" not in data or key not in data:
+        return default
+    value = data[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean, got {value!r}")
+    return value
+
+
+@contextlib.contextmanager
+def _sync_lock():
+    """Serialize sync runs with an advisory file lock (single-host)."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = os.environ.get(
+        "NETOSYNC_LOCK_FILE", "/tmp/octodns-sync.lock"
+    )
+    with open(lock_path, "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _chdir(directory: str):
+    """Run with `directory` as CWD so config-relative paths resolve there."""
+    previous = os.getcwd()
+    os.chdir(directory)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 class OctoDNSSync(Script):
@@ -78,10 +246,17 @@ class OctoDNSSync(Script):
             "Uncheck 'Commit changes' for a dry-run."
         )
         commit_default = False
+        # Two configs against real providers can outlast the default RQ
+        # timeout; being killed mid-apply leaves a partial sync.
+        job_timeout = 1800
 
     config_files = TextVar(
         label="Config files",
-        description="One octoDNS YAML config path per line.",
+        description=(
+            "One octoDNS YAML config path per line. Paths must resolve "
+            "inside an allowed config directory "
+            "(/opt/netbox/octodns-config by default)."
+        ),
         default="\n".join(DEFAULT_CONFIG_FILES),
         required=False,
     )
@@ -91,79 +266,152 @@ class OctoDNSSync(Script):
         default=True,
         required=False,
     )
+    debug = BooleanVar(
+        label="Debug",
+        description="Mirror `octodns-sync --debug` (overrides Quiet).",
+        default=False,
+        required=False,
+    )
+    force = BooleanVar(
+        label="Force unsafe plans",
+        description=(
+            "Mirror `octodns-sync --force`: apply plans that exceed "
+            "octoDNS safety thresholds (>30% updates/deletes or root NS "
+            "changes). Leave unchecked unless a dry-run was refused."
+        ),
+        default=False,
+        required=False,
+    )
 
     def run(self, data: dict, commit: bool) -> str:
         """Execute octoDNS sync for each configured YAML file."""
-        config_paths = _resolve_config_files(data)
-        quiet = _resolve_quiet(data)
-        dry_run = not bool(commit)
+        if type(commit) is not bool:
+            raise TypeError(f"commit must be a bool, got {commit!r}")
+        quiet = _resolve_bool(data, "quiet", True)
+        debug = _resolve_bool(data, "debug", False)
+        force = _resolve_bool(data, "force", False)
+        dry_run = not commit
         mode_label = "DRY-RUN" if dry_run else "COMMIT (--doit)"
 
+        # Validate every path before syncing anything, so a bad entry
+        # cannot leave earlier configs applied and later ones unrun.
+        requested = _resolve_config_files(data)
+        config_paths: list[str] = []
+        errors: list[str] = []
+        for path in requested:
+            try:
+                resolved = _validate_config_path(path)
+            except ValueError as exc:
+                errors.append(str(exc))
+            else:
+                if resolved not in config_paths:
+                    config_paths.append(resolved)
+        if errors:
+            for err in errors:
+                self.log_failure(err)
+            raise ValueError("; ".join(errors))
+
         self.log_info(
-            f"Starting octoDNS sync [{mode_label}, quiet={quiet}] for {len(config_paths)} config(s)."
+            f"Starting octoDNS sync [{mode_label}, quiet={quiet}, "
+            f"debug={debug}, force={force}] for {len(config_paths)} config(s)."
         )
 
-        root_logger = logging.getLogger()
-        plan_logger = logging.getLogger("Plan")
-        prev_root_level = root_logger.level
-        prev_plan_level = plan_logger.level
-
-        handler = NetBoxLogHandler(self)
-        root_logger.addHandler(handler)
-
-        if quiet:
-            root_logger.setLevel(logging.WARNING)
-            plan_logger.setLevel(logging.INFO)
-        else:
-            root_logger.setLevel(logging.INFO)
-            plan_logger.setLevel(logging.INFO)
-
-        summaries: list[str] = []
+        outcomes: list[str] = []
         plan_outputs: list[str] = []
         failures: list[str] = []
 
-        try:
-            for config_path in config_paths:
-                cfg = Path(config_path)
-                if not cfg.is_file():
-                    err = f"Config file not found: {config_path}"
-                    self.log_failure(err)
-                    failures.append(err)
-                    continue
+        with _sync_lock():
+            root_logger = logging.getLogger()
+            plan_logger = logging.getLogger("Plan")
+            prev_root_level = root_logger.level
+            prev_plan_level = plan_logger.level
+            prev_plan_propagate = plan_logger.propagate
 
-                self.log_info(f"Running octoDNS with config: {config_path}")
-                plan_buf = io.StringIO()
-                try:
-                    manager = Manager(config_file=config_path)
-                    total_changes = manager.sync(
-                        dry_run=dry_run,
-                        plan_output_fh=plan_buf,
-                    )
-                    captured_plan = plan_buf.getvalue().strip()
-                    if captured_plan:
-                        plan_outputs.append(f"=== {cfg.name} ===\n{captured_plan}")
+            handler = NetBoxLogHandler(self)
+            plan_capture = _PlanCaptureHandler()
+            try:
+                root_logger.addHandler(handler)
+                plan_logger.addHandler(plan_capture)
+                # The plan is returned in the script output; don't also
+                # forward it through the root handler as a log message
+                # (NetBox renders log messages as Markdown and mangles it).
+                plan_logger.propagate = False
+                plan_logger.setLevel(logging.INFO)
+                if debug:
+                    root_logger.setLevel(logging.DEBUG)
+                elif quiet:
+                    root_logger.setLevel(logging.WARNING)
+                else:
+                    root_logger.setLevel(logging.INFO)
 
-                    if dry_run:
-                        msg = f"{cfg.name}: dry-run completed (no changes applied)."
-                    else:
-                        msg = f"{cfg.name}: sync completed ({total_changes} change(s) applied)."
-                    self.log_success(msg)
-                    summaries.append(msg)
-                except Exception as exc:
-                    err = f"{cfg.name}: sync failed: {exc}"
-                    self.log_failure(err)
-                    self.log_debug(traceback.format_exc())
-                    failures.append(err)
-        finally:
-            root_logger.removeHandler(handler)
-            root_logger.setLevel(prev_root_level)
-            plan_logger.setLevel(prev_plan_level)
+                for config_path in config_paths:
+                    self.log_info(f"Running octoDNS with config: {config_path}")
+                    plan_capture.messages.clear()
+                    plan_buf = io.StringIO()
+                    try:
+                        with _chdir(str(Path(config_path).parent)):
+                            manager = Manager(config_file=config_path)
+                            total_changes = manager.sync(
+                                dry_run=dry_run,
+                                force=force,
+                                plan_output_fh=plan_buf,
+                            )
+                        plan_text = "\n".join(
+                            part
+                            for part in (
+                                "\n".join(plan_capture.messages).strip(),
+                                plan_buf.getvalue().strip(),
+                            )
+                            if part
+                        )
+                        if plan_text:
+                            plan_outputs.append(
+                                f"=== {config_path} ===\n{plan_text}"
+                            )
+                        if dry_run:
+                            msg = (
+                                f"{config_path}: dry-run completed "
+                                f"(no changes applied)."
+                            )
+                        else:
+                            msg = (
+                                f"{config_path}: sync completed "
+                                f"({total_changes} change(s) applied)."
+                            )
+                        self.log_success(msg)
+                        outcomes.append(msg)
+                    except Exception as exc:
+                        err = f"{config_path}: sync failed: {exc}"
+                        self.log_failure(err)
+                        self.log_debug(traceback.format_exc())
+                        captured = "\n".join(
+                            plan_capture.messages
+                        ).strip()
+                        if captured:
+                            plan_outputs.append(
+                                f"=== {config_path} (failed) ===\n{captured}"
+                            )
+                        outcomes.append(err)
+                        failures.append(err)
+            finally:
+                root_logger.removeHandler(handler)
+                plan_logger.removeHandler(plan_capture)
+                plan_logger.propagate = prev_plan_propagate
+                root_logger.setLevel(prev_root_level)
+                plan_logger.setLevel(prev_plan_level)
 
-        if failures:
-            raise RuntimeError("; ".join(failures))
-
-        output_parts = [f"Mode: {mode_label}", *summaries]
+        output_parts = [f"Mode: {mode_label}", *outcomes]
         if plan_outputs:
             output_parts.append("")
             output_parts.extend(plan_outputs)
-        return "\n".join(output_parts)
+        output = "\n".join(output_parts)
+
+        if failures:
+            # Raise with the full outcome summary (including configs
+            # that did apply) so a partial sync is never silent.
+            self.log_failure(
+                f"{len(failures)} of {len(config_paths)} config(s) failed; "
+                f"see output for per-config outcomes."
+            )
+            raise RuntimeError(output)
+        return output

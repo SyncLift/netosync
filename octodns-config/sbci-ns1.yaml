@@ -1,16 +1,21 @@
 ---
+# Relative provider directories are resolved relative to this config
+# file's directory by the NetBox scripts (not the worker CWD). For
+# production configs, absolute directories are still recommended.
 providers:
   config:
     class: octodns.provider.yaml.YamlProvider
-    directory: ./zones/source
+    directory: ../zones/source
     default_ttl: 300
     enforce_order: true
+    escaped_semicolons: true
 
   ns1_yaml:
     class: octodns.provider.yaml.YamlProvider
-    directory: ./zones/ns1
+    directory: ../zones/ns1
     default_ttl: 300
     enforce_order: true
+    escaped_semicolons: true
 
 zones:
   example.com.:

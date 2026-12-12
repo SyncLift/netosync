@@ -55,6 +55,10 @@ def main() -> int:
         default=False,
         help="Run scripts/octodns_lite.py instead of the full script.",
     )
+    parser.add_argument("--zones", default="", help="Eligible zones (comma list).")
+    parser.add_argument("--sources", default="", help="Eligible sources (comma list).")
+    parser.add_argument("--targets", default="", help="Eligible targets (comma list).")
+    parser.add_argument("--checksum", default="", help="Plan checksum from a reviewed dry-run.")
     parser.add_argument(
         "--event-hook",
         action="store_true",
@@ -110,7 +114,16 @@ def main() -> int:
                 "Pass --commit to reproduce that locally; dry-running."
             )
     else:
-        data = {"config_files": "\n".join(configs), "force": args.force}
+        data = {
+            "config_files": "\n".join(configs),
+            "force": args.force,
+            "eligible_zones": args.zones,
+            "eligible_sources": args.sources,
+            "eligible_targets": args.targets,
+            "checksum": args.checksum,
+        }
+        if args.lite and (args.verbose or args.debug):
+            print("NOTE: --verbose/--debug have no effect with --lite.")
         if not args.lite:
             data["quiet"] = not args.verbose
             data["debug"] = args.debug

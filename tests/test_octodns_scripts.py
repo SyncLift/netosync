@@ -177,7 +177,7 @@ class TestAllowlist(ScriptTestCase):
         for module_run in (self.run_full, self.run_lite):
             with self.assertRaises(ValueError) as ctx:
                 module_run({"config_files": str(outside)})
-            self.assertIn("outside the allowed", str(ctx.exception))
+            self.assertIn("outside", str(ctx.exception))
 
     def test_h2_symlink_escape_rejected(self):
         outside = self.tmp / "outside.yaml"
@@ -274,9 +274,21 @@ class TestInputHygiene(ScriptTestCase):
         self.assertEqual(out.count("dry-run completed"), 1)
 
     def test_m3_too_many_configs_rejected(self):
-        many = "\n".join([str(self.ns1)] * (octodns_sync.MAX_CONFIG_FILES + 1))
+        # Cap applies to distinct configs after dedupe: 17 copies of one
+        # config are fine, 17 distinct configs are not.
+        out = self.run_full(
+            {"config_files": "\n".join([str(self.ns1)] * 17), "quiet": True}
+        )
+        self.assertEqual(out.count("dry-run completed"), 1)
+        many = []
+        for i in range(octodns_sync.MAX_CONFIG_FILES + 1):
+            cfg = self.tmp / f"octodns-config/c{i}.yaml"
+            cfg.write_text(self.ns1.read_text())
+            many.append(str(cfg))
         with self.assertRaises(ValueError):
-            self.run_full({"config_files": many})
+            self.run_full({"config_files": "\n".join(many), "quiet": True})
+        with self.assertRaises(ValueError):
+            self.run_lite({"config_files": "\n".join(many)})
 
 
 class TestLogHandler(ScriptTestCase):
@@ -359,6 +371,140 @@ class TestRunLocalHarness(unittest.TestCase):
         result = self._run("--verbose")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Summary:", result.stdout)
+
+
+class TestHunt2(ScriptTestCase):
+    """Regression tests for the second bug hunt (post-lite-compression)."""
+
+    def _cfg_with(self, name, extra):
+        cfg = self.tmp / "octodns-config" / name
+        cfg.write_text(self.ns1.read_text() + extra)
+        return cfg
+
+    def test_lite_line_cap(self):
+        lines = (REPO / "scripts/octodns_lite.py").read_text().splitlines()
+        self.assertLessEqual(len(lines), 20)
+
+    def test_lite_job_timeout(self):
+        self.assertEqual(octodns_lite.OctoDNSSync.Meta.job_timeout, 1800)
+
+    def test_lite_env_trailing_colon_does_not_allow_cwd(self):
+        outside = self.tmp / "outside.yaml"
+        outside.write_text(
+            self.ns1.read_text().replace("../zones", "zones")
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"NETOSYNC_ALLOWED_CONFIG_DIRS": str(self.tmp / "octodns-config") + ":"},
+        ):
+            cwd = os.getcwd()
+            os.chdir(self.tmp)
+            try:
+                with self.assertRaises(ValueError):
+                    self.run_lite({"config_files": str(outside)})
+            finally:
+                os.chdir(cwd)
+
+    def test_plan_markdown_captured_both(self):
+        cfg = self._cfg_with(
+            "md.yaml",
+            "manager:\n  plan_outputs:\n"
+            "    md: {class: octodns.provider.plan.PlanMarkdown}\n",
+        )
+        self.assertIn("Summary", self.run_lite({"config_files": str(cfg)}))
+        self.assertIn(
+            "Summary",
+            self.run_full({"config_files": str(cfg), "quiet": True}),
+        )
+
+    def test_plan_logger_debug_level_captured_both(self):
+        cfg = self._cfg_with(
+            "dbg.yaml",
+            "manager:\n  plan_outputs:\n"
+            "    pl: {class: octodns.provider.plan.PlanLogger, level: debug}\n",
+        )
+        self.assertIn("Summary", self.run_lite({"config_files": str(cfg)}))
+        self.assertIn(
+            "Summary",
+            self.run_full({"config_files": str(cfg), "quiet": True}),
+        )
+
+    def test_plan_not_duplicated_full(self):
+        cfg = self._cfg_with(
+            "both.yaml",
+            "manager:\n  plan_outputs:\n"
+            "    pl: {class: octodns.provider.plan.PlanLogger}\n"
+            "    md: {class: octodns.provider.plan.PlanMarkdown}\n",
+        )
+        out = self.run_full({"config_files": str(cfg), "quiet": True})
+        self.assertEqual(out.count("Summary:"), 1)
+
+    def test_lite_plan_logger_state_restored(self):
+        plan = logging.getLogger("Plan")
+        plan.setLevel(logging.WARNING)
+        plan.propagate = True
+        try:
+            self.run_lite({"config_files": str(self.ns1)})
+            self.assertEqual(plan.level, logging.WARNING)
+            self.assertTrue(plan.propagate)
+        finally:
+            plan.setLevel(logging.NOTSET)
+
+    def test_lite_force_must_be_bool(self):
+        with self.assertRaises(ValueError):
+            self.run_lite({"config_files": str(self.ns1), "force": "true"})
+
+    def test_env_override_revokes_defaults_both(self):
+        for module, run in (
+            (octodns_sync, self.run_full),
+            (octodns_lite, self.run_lite),
+        ):
+            with mock.patch.object(
+                module, "DEFAULT_CONFIG_FILES", [str(self.ns1)]
+            ), mock.patch.dict(
+                os.environ,
+                {"NETOSYNC_ALLOWED_CONFIG_DIRS": "/nonexistent-elsewhere"},
+            ):
+                with self.assertRaises(ValueError):
+                    run({"id": 1})
+
+    def test_bad_lock_path_logs_failure_both(self):
+        for module, data in (
+            (octodns_sync, {"config_files": str(self.ns1), "quiet": True}),
+            (octodns_lite, {"config_files": str(self.ns1)}),
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {"NETOSYNC_LOCK_FILE": str(self.tmp / "nope/lock")},
+            ):
+                script = module.OctoDNSSync()
+                with self.assertRaises(RuntimeError):
+                    script.run(data, commit=False)
+                self.assertTrue(script.failed)
+
+    def test_eligible_targets_scopes_sync(self):
+        out = self.run_lite(
+            {"config_files": str(self.ns1), "eligible_targets": "nope"}
+        )
+        self.assertNotIn("Summary", out)
+        out = self.run_full(
+            {
+                "config_files": str(self.ns1),
+                "quiet": True,
+                "eligible_zones": "example.com.",
+            }
+        )
+        self.assertIn("Summary", out)
+
+    def test_redaction(self):
+        self.assertNotIn(
+            "hunter2",
+            octodns_sync._redact("https://user:hunter2@example.com/?token=abc123"),
+        )
+        self.assertNotIn(
+            "abc123",
+            octodns_sync._redact("https://user:hunter2@example.com/?token=abc123"),
+        )
 
 
 if __name__ == "__main__":

@@ -1,20 +1,20 @@
-import fcntl, logging, os; from pathlib import Path; from extras.scripts import BooleanVar, Script, TextVar; from octodns.manager import Manager
-DEFAULT_CONFIG_FILES = ["/opt/netbox/octodns-config/sbci-ns1.yaml", "/opt/netbox/octodns-config/sbci-ns2.yaml"]
+import io, logging, os, re; fcntl = __import__("fcntl") if os.name == "posix" else None; from pathlib import Path; from extras.scripts import BooleanVar, Script, TextVar; from octodns.manager import Manager; DEFAULT_CONFIG_FILES = ["/opt/netbox/octodns-config/sbci-ns1.yaml", "/opt/netbox/octodns-config/sbci-ns2.yaml"]  # lite: hard cap 20 lines
 class OctoDNSSync(Script):
-    class Meta: name, description, commit_default = "OctoDNS Sync", "Run octoDNS sync; uncheck 'Commit changes' for a dry-run.", False
-    config_files, force = TextVar(label="Config files", default="\n".join(DEFAULT_CONFIG_FILES), required=False), BooleanVar(label="Force unsafe plans", default=False, required=False)
+    class Meta: name, description, commit_default, job_timeout = "OctoDNS Sync", "Run octoDNS sync; uncheck 'Commit changes' for a dry-run.", False, 1800
+    config_files, eligible_zones, eligible_sources, eligible_targets, checksum, force = TextVar(label="Config files", description="One path per line; must resolve inside an allowed directory.", default="\n".join(DEFAULT_CONFIG_FILES), required=False), TextVar(label="Eligible zones", description="Comma/newline list; empty = all.", required=False), TextVar(label="Eligible sources", required=False), TextVar(label="Eligible targets", required=False), TextVar(label="Plan checksum", description="Checksum from a reviewed dry-run plan; empty = unchecked.", required=False), BooleanVar(label="Force unsafe plans", description="Apply plans over octoDNS safety thresholds.", default=False, required=False)
     def run(self, data, commit):
         if type(commit) is not bool: raise TypeError(f"commit must be a bool, got {commit!r}")
         if not isinstance(data, dict): raise ValueError(f"Expected dict data, got {type(data).__name__}")
-        form, raw = "config_files" in data, data.get("config_files"); items = [l for l in raw.splitlines() if l.strip()] if isinstance(raw, str) else raw if isinstance(raw, (list, tuple)) else None
-        if form and (not items or not all(isinstance(i, str) and i.strip() for i in items)): raise ValueError("config_files must list at least one non-empty path")
-        allowed = [Path(d).resolve() for d in (os.environ.get("NETOSYNC_ALLOWED_CONFIG_DIRS") or "/opt/netbox/octodns-config").split(os.pathsep)]; paths = list(dict.fromkeys(str(Path(i.strip()).resolve()) for i in (items if form else DEFAULT_CONFIG_FILES)))
-        if (bad := [p for p in paths if not (Path(p).is_file() and any(Path(p).is_relative_to(d) for d in allowed))]): raise ValueError(f"Config(s) {bad} are missing or outside the allowed config directories")
-        out, plans, buf, failed, cap, plan, cwd = [], [], [], 0, logging.Handler(), logging.getLogger("Plan"), os.getcwd(); cap.emit = lambda r: buf.append(r.getMessage()); plan.setLevel(logging.INFO); lock = open(os.environ.get("NETOSYNC_LOCK_FILE", "/tmp/octodns-sync.lock"), "a+"); fcntl.flock(lock, fcntl.LOCK_EX)
+        form, raw = "config_files" in data, data.get("config_files"); items = [l for l in raw.splitlines() if l.strip()] if isinstance(raw, str) else raw if isinstance(raw, (list, tuple)) else None; elig = {k: [x.strip() for x in re.split(r"[,\n]", data.get(k) if form and isinstance(data.get(k), str) else "") if x.strip()] for k in ("eligible_zones", "eligible_sources", "eligible_targets")}; cksum = data.get("checksum") if form else None
+        if form and (not items or not all(isinstance(i, str) and i.strip() for i in items) or data.get("force") not in (True, False, None) or not all(isinstance(data.get(k), (str, type(None))) for k in (*elig, "checksum"))): raise ValueError("config_files must list non-empty paths; force must be bool; eligible_*/checksum must be strings")
+        allowed = [Path(d.strip()).expanduser().resolve() for d in os.environ["NETOSYNC_ALLOWED_CONFIG_DIRS"].split(os.pathsep) if d.strip()] if os.environ.get("NETOSYNC_ALLOWED_CONFIG_DIRS") else [Path(p).expanduser().parent.resolve() for p in DEFAULT_CONFIG_FILES]; paths = list(dict.fromkeys(str(Path(i.strip()).expanduser().resolve()) for i in (items if form else DEFAULT_CONFIG_FILES)))
+        bad = [p for p in paths if not (Path(p).is_file() and any(Path(p).is_relative_to(d) for d in allowed))];  _ = (_ for _ in ()).throw(ValueError(f"Config(s) {bad} are missing/outside allowed dirs, or over the 16-config limit")) if bad or len(paths) > 16 else None
+        out, plans, buf, fh, failed, cap, plan, cwd, pl, pp = [], [], [], io.StringIO(), 0, logging.Handler(), logging.getLogger("Plan"), os.getcwd(), logging.getLogger("Plan").level, logging.getLogger("Plan").propagate; cap.emit = lambda r: buf.append(r.getMessage()); plan.setLevel(logging.DEBUG); plan.propagate = False
+        try: lock = open(os.environ.get("NETOSYNC_LOCK_FILE", "/tmp/octodns-sync.lock"), "a+"); fcntl.flock(lock, fcntl.LOCK_EX) if fcntl else None
+        except OSError as e: plan.setLevel(pl); plan.propagate = pp; self.log_failure(f"Cannot open sync lock: {e}"); raise RuntimeError(f"Cannot open sync lock: {e}") from e
         for p in paths:
-            try: plan.addHandler(cap); os.chdir(Path(p).parent); n = Manager(config_file=p).sync(dry_run=not commit, force=form and data.get("force") is True); out.append(f"{p}: " + (f"sync completed ({n} change(s) applied)." if commit else "dry-run completed (no changes applied)."))
-            except Exception as e: out.append(f"{p}: sync failed: {e}"); failed += 1
-            finally: os.chdir(cwd); plan.removeHandler(cap); plans.append(f"=== {p} ===\n" + "\n".join(buf)); buf.clear()
-        res = "\n".join([f"Mode: {'COMMIT (--doit)' if commit else 'DRY-RUN'}", *out, "", *plans])
-        if failed: raise RuntimeError(res)
-        return res
+            try: plan.addHandler(cap); os.chdir(Path(p).parent); fh.seek(0); fh.truncate(); n = Manager(config_file=p).sync(dry_run=not commit, force=form and data.get("force") is True, plan_output_fh=fh, checksum=cksum.strip() or None if isinstance(cksum, str) else None, **elig); out.append(f"{p}: " + (f"sync completed ({n} change(s) applied)." if commit else "dry-run completed (no changes applied).")); self.log_success(out[-1])
+            except Exception as e: out.append(f"{p}: sync failed: {re.sub(r'((?:api[_-]?key|token|password|secret)=)[^&\s]+', r'\1***', re.sub(r'(://[^:/@\s]+:)[^@\s]+@', r'\1***@', str(e)), flags=re.I)}"); failed += 1; self.log_failure(out[-1])
+            finally: os.chdir(cwd); plan.removeHandler(cap); txt = fh.getvalue().strip() or "\n".join(buf).strip(); plans.append(f"=== {p} ===\n{txt}") if txt else None; buf.clear()
+        plan.setLevel(pl); plan.propagate = pp; lock.close(); res = "\n".join([f"Mode: {'COMMIT (--doit)' if commit else 'DRY-RUN'}", *out, "", *plans]); res = res[:100000] + ("\n[output truncated]" if len(res) > 100000 else "")
+        return (_ for _ in ()).throw(RuntimeError(res)) if failed else res

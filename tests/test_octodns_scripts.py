@@ -606,6 +606,101 @@ class TestHardening(ScriptTestCase):
                  "checksum": checksum}
             )
 
+    def _checksums(self, out):
+        return [
+            line.split("checksum=")[1].strip()
+            for line in out.splitlines()
+            if "checksum=" in line
+        ]
+
+    def test_checksum_binds_without_config_enable_checksum(self):
+        # Neither fixture config sets manager.enable_checksum; the
+        # scripts force it, so a dry-run still emits a checksum and
+        # a bogus one cannot slip through as a placebo.
+        for run in (self.run_lite, self.run_full):
+            with self.subTest(run=run.__name__):
+                data = {"config_files": str(self.ns1), "quiet": True}
+                out = run(data)
+                checksums = self._checksums(out)
+                self.assertEqual(len(checksums), 1)
+                with self.assertRaises(RuntimeError):
+                    run(
+                        {**data, "checksum": "deadbeef" * 8},
+                        commit=True,
+                    )
+                # The refused commit applied nothing.
+                self.assertIn(
+                    "stale",
+                    (self.tmp / "zones/ns1/example.com.yaml").read_text(),
+                )
+                out = run(
+                    {**data, "checksum": checksums[0]}, commit=True
+                )
+                self.assertIn("applied", out)
+                # Reset the target for the other script.
+                (self.tmp / "zones/ns1/example.com.yaml").write_text(
+                    TARGET_ZONE
+                )
+
+    def test_checksum_count_must_match_config_count(self):
+        # One checksum for two configs used to apply the first and
+        # fail the second; now it is refused before anything syncs.
+        both = f"{self.ns1}\n{self.ns2}"
+        for run in (self.run_lite, self.run_full):
+            with self.subTest(run=run.__name__):
+                with self.assertRaises(ValueError):
+                    run(
+                        {
+                            "config_files": both,
+                            "quiet": True,
+                            "checksum": "deadbeef" * 8,
+                        },
+                        commit=True,
+                    )
+                for zone in ("ns1", "ns2"):
+                    self.assertIn(
+                        "stale",
+                        (
+                            self.tmp / f"zones/{zone}/example.com.yaml"
+                        ).read_text(),
+                    )
+
+    def test_per_config_checksums_apply_both(self):
+        # Distinct ns2 target so the two plans (and checksums)
+        # differ and order actually matters.
+        ns2_zone = self.tmp / "zones/ns2/example.com.yaml"
+        ns2_zone.write_text(
+            TARGET_ZONE.replace("192.0.2.99", "192.0.2.98")
+        )
+        both = f"{self.ns1}\n{self.ns2}"
+        out = self.run_full({"config_files": both, "quiet": True})
+        checksums = self._checksums(out)
+        self.assertEqual(len(checksums), 2)
+        self.assertNotEqual(checksums[0], checksums[1])
+        # Swapped order must not apply either config.
+        with self.assertRaises(RuntimeError):
+            self.run_full(
+                {
+                    "config_files": both,
+                    "quiet": True,
+                    "checksum": ",".join(reversed(checksums)),
+                },
+                commit=True,
+            )
+        out = self.run_lite(
+            {
+                "config_files": both,
+                "checksum": "\n".join(checksums),
+            },
+            commit=True,
+        )
+        self.assertEqual(out.count("applied"), 2)
+        for zone in ("ns1", "ns2"):
+            self.assertNotIn(
+                "stale",
+                (self.tmp / f"zones/{zone}/example.com.yaml").read_text(),
+            )
+
     def test_eligible_sources_scopes_sync(self):
         out = self.run_full(
             {

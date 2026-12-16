@@ -246,15 +246,23 @@ def _resolve_list(data: dict, key: str) -> list[str]:
     return [item.strip() for item in re.split(r"[,\n]", value) if item.strip()]
 
 
-def _resolve_checksum(data: dict) -> str | None:
+def _resolve_checksums(data: dict) -> list[str]:
+    """Plan checksums, one per config file, in config order.
+
+    A single checksum field shared across several configs can only
+    ever match one plan, leaving the rest to fail after earlier
+    configs applied. Accept a comma/newline list instead and let the
+    caller refuse a count that does not match the config count
+    before anything syncs.
+    """
     if not isinstance(data, dict) or "config_files" not in data:
-        return None
+        return []
     value = data.get("checksum")
     if value is None:
-        return None
+        return []
     if not isinstance(value, str):
         raise ValueError(f"checksum must be a string, got {value!r}")
-    return value.strip() or None
+    return [item.strip() for item in re.split(r"[,\n]", value) if item.strip()]
 
 
 def _resolve_bool(data: dict, key: str, default: bool) -> bool:
@@ -401,8 +409,9 @@ class OctoDNSSync(Script):
     checksum = TextVar(
         label="Plan checksum",
         description=(
-            "Checksum from a reviewed dry-run plan (requires "
-            "enable_checksum in the config); empty = unchecked."
+            "Checksum(s) from a reviewed dry-run plan, one per "
+            "config file in order (comma/newline separated); "
+            "empty = unchecked."
         ),
         required=False,
     )
@@ -445,8 +454,8 @@ class OctoDNSSync(Script):
                     "eligible_targets",
                 )
             }
-            checksum = _resolve_checksum(data)
-            if checksum and not commit:
+            checksums = _resolve_checksums(data)
+            if checksums and not commit:
                 # octoDNS treats a matching checksum as authorization
                 # to apply even when dry_run=True; never pass one on
                 # a dry-run.
@@ -509,6 +518,17 @@ class OctoDNSSync(Script):
                 for err in errors:
                     self.log_failure(err)
                 raise ValueError("; ".join(errors))
+            if checksums and len(checksums) != len(config_paths):
+                # Refuse before syncing anything: a checksum list
+                # that does not line up 1:1 with the configs would
+                # otherwise apply some configs and fail the rest.
+                err = (
+                    f"got {len(checksums)} checksum(s) for "
+                    f"{len(config_paths)} config(s); supply one "
+                    "checksum per config file, in order, or none"
+                )
+                self.log_failure(err)
+                raise ValueError(err)
 
             self.log_info(
                 f"Starting octoDNS sync [{mode_label}, quiet={quiet}, "
@@ -546,7 +566,7 @@ class OctoDNSSync(Script):
                 else:
                     root_logger.setLevel(logging.INFO)
 
-                for config_path in config_paths:
+                for index, config_path in enumerate(config_paths):
                     self.log_info(
                         f"Running octoDNS with config: {config_path}"
                     )
@@ -560,12 +580,29 @@ class OctoDNSSync(Script):
                                 "validation and use; refusing to run"
                             )
                         with _chdir(str(Path(config_path).parent)):
-                            manager = Manager(config_file=config_path)
+                            # Force checksum computation on for
+                            # dry-runs (emit one to review) and
+                            # checksum commits (verify it), even
+                            # when the config omits
+                            # manager.enable_checksum -- otherwise
+                            # a submitted checksum is a placebo.
+                            # An unchecked commit stays unchecked:
+                            # with enable_checksum on, octoDNS
+                            # refuses a commit carrying no checksum.
+                            manager = Manager(
+                                config_file=config_path,
+                                enable_checksum=dry_run
+                                or bool(checksums),
+                            )
                             total_changes = manager.sync(
                                 dry_run=dry_run,
                                 force=force,
                                 plan_output_fh=plan_buf,
-                                checksum=checksum,
+                                checksum=(
+                                    checksums[index]
+                                    if checksums
+                                    else None
+                                ),
                                 **eligible,
                             )
                         # Prefer explicit plan outputs (e.g.
